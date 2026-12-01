@@ -2,6 +2,11 @@
 
 Real-time eye detection and drowsiness monitoring using a laptop webcam. Built with Python, OpenCV, dlib, MediaPipe, and PySide6.
 
+
+<p align="center">
+  <img src="assets/dashboard_preview.png" alt="Drowsiness Detection PySide6 Dashboard Preview" width="90%" />
+</p>
+
 ## Features
 
 - **Real-time eye tracking** via MediaPipe Face Mesh (468 landmarks)
