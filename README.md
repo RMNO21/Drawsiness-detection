@@ -9,7 +9,9 @@
 A **real-time, multi-modal driver fatigue monitoring system** built with Python, OpenCV (YuNet), dlib 68-point facial landmarks, and PySide6. Designed for high accuracy, deterministic testability, low-light resilience, and clean headless or desktop deployment.
 
 <p align="center">
-  <img src="assets/dashboard_preview.png" alt="Drowsiness Detection PySide6 Dashboard Preview" width="90%" />
+  <img width="508" height="309" alt="image" src="https://github.com/user-attachments/assets/6c49cf9f-2029-4c76-981f-6c288c862e6d" />
+
+" />
 </p>
 
 ## Why v2.0?
