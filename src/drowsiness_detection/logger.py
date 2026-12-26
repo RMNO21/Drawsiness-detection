@@ -1,7 +1,4 @@
-"""Logging configuration for the Drowsiness Detection System.
-
-Sets up structured logging with file rotation and console output.
-"""
+"""Structured logging setup with rotating file output."""
 
 from __future__ import annotations
 
@@ -16,25 +13,17 @@ def setup_logging(
     max_bytes: int = 5 * 1024 * 1024,
     backup_count: int = 5,
 ) -> None:
-    """Configure application-wide logging.
-
-    Args:
-        level: Log level string (DEBUG, INFO, WARNING, ERROR, CRITICAL).
-        log_dir: Directory for log files.
-        max_bytes: Max size per log file before rotation.
-        backup_count: Number of rotated log files to keep.
-    """
+    """Configure application-wide rotating file and console logging."""
     log_path = Path(log_dir)
     log_path.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
-
     if root.handlers:
         root.handlers.clear()
 
     fmt = logging.Formatter(
-        fmt="%(asctime)s | %(levelname)-8s | %(name)-20s | %(message)s",
+        fmt="%(asctime)s | %(levelname)-8s | %(name)-28s | %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 

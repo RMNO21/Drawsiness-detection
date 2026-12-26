@@ -1,18 +1,51 @@
-name: CI Validation
+name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
 
 jobs:
-  validate:
-    name: Code Standards & Syntax Validation
-    runs-on: windows-latest
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.10"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.11"
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Verify repository structure
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install headless test & lint dependencies
         run: |
-          Get-ChildItem -Recurse | Select-Object -First 30 Name, Length
+          python -m pip install --upgrade pip
+          pip install numpy opencv-python-headless pytest ruff
+
+      - name: Syntax check all Python modules (including GUI & detector)
+        run: |
+          python -c "import pathlib, py_compile; files = sorted([pathlib.Path('main.py'), *pathlib.Path('src').rglob('*.py'), *pathlib.Path('tests').rglob('*.py')]); [py_compile.compile(str(f), doraise=True) for f in files]; print(f'Compiled {len(files)} files cleanly')"
+
+      - name: Lint with Ruff
+        run: ruff check src tests main.py
+
+      - name: Run test suite
+        run: pytest -v
+
+      - name: Run synthetic engine benchmark
+        run: python main.py --benchmark

@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "drowsiness-detection"
+version = "2.0.0"
+description = "Real-time multi-modal driver fatigue monitoring system (EAR, MAR, PERCLOS, Head Pose, Low-Light CLAHE)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "RMNO21" }]
+keywords = [
+    "computer-vision",
+    "drowsiness-detection",
+    "driver-safety",
+    "fatigue-detection",
+    "perclos",
+    "ear",
+    "mar",
+    "head-pose-estimation",
+    "opencv",
+    "dlib",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
+dependencies = [
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "dlib>=19.24.0",
+]
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.5.0"]
+audio = ["pygame>=2.5.0"]
+full = [
+    "PySide6>=6.5.0",
+    "pygame>=2.5.0",
+    "psutil>=5.9.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+drowsiness-detect = "drowsiness_detection.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/RMNO21/Drawsiness-detection"
+Repository = "https://github.com/RMNO21/Drawsiness-detection"
+Issues = "https://github.com/RMNO21/Drawsiness-detection/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B"]
+ignore = ["E501"]

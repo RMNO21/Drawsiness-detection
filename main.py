@@ -1,24 +1,15 @@
-"""Drowsiness Detection System - Main Entry Point."""
-import sys, signal, logging
-from PySide6.QtWidgets import QApplication
-from config import AppConfig
-from logger import setup_logging
-from gui import DrowsinessApp
+"""Root launcher preserving `python main.py` compatibility."""
 
-def _sigint(signum, frame):
-    logging.info("Signal %d received", signum); sys.exit(0)
+from __future__ import annotations
 
-def main():
-    signal.signal(signal.SIGINT, _sigint)
-    config = AppConfig.load()
-    setup_logging(config.log_level, config.log_dir)
-    logging.info("="*60)
-    logging.info("Drowsiness Detection System v1.0.0")
-    logging.info("="*60)
-    qapp = QApplication(sys.argv)
-    app = DrowsinessApp(config)
-    app.show()
-    return qapp.exec()
+import sys
+from pathlib import Path
+
+_SRC = str(Path(__file__).resolve().parent / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from drowsiness_detection.cli import main  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
