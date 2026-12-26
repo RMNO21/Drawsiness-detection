@@ -66,8 +66,8 @@ static bool        auto_zoom_enabled     = true;
 
 // Quality-gated calibration settings
 static const int   CAL_TARGET_SAMPLES    = 24;
-static const float CAL_MIN_EYE_RANGE     = 26.0f;  // Reject flat walls/cheeks
-static const float CAL_MAX_P10_DIFF      = 58.0f;
+static const float CAL_MIN_EYE_RANGE     = 16.0f;  // Reject flat walls while passing QQVGA JPEG eyes
+static const float CAL_MAX_P10_DIFF      = 65.0f;
 static const int   CAL_MAX_EYE_DY        = 14;
 static const float CAL_MIN_LUMA          = 40.0f;
 static const float CAL_MAX_LUMA          = 235.0f;
