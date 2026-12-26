@@ -1,0 +1,26 @@
+{
+  "name": "drowsiness_esp32_kiosk_replay_v1",
+  "description": "Deterministic recorded telemetry sequence for reliable offline presentations (?demo=1)",
+  "interval_ms": 200,
+  "frames": [
+    {"open_pct": 98, "l_pct": 99, "r_pct": 97, "perclos": 0, "blinks": 0, "closed_s": 0.0, "state": "ROAD OK", "gaze": 0.02, "fps": 28.4, "heap_kb": 212, "phase": "Baseline calibrated (eyes open)"},
+    {"open_pct": 96, "l_pct": 95, "r_pct": 97, "perclos": 0, "blinks": 0, "closed_s": 0.0, "state": "ROAD OK", "gaze": -0.01, "fps": 29.1, "heap_kb": 212, "phase": "Steady driving"},
+    {"open_pct": 94, "l_pct": 94, "r_pct": 94, "perclos": 0, "blinks": 0, "closed_s": 0.0, "state": "ROAD OK", "gaze": 0.03, "fps": 29.6, "heap_kb": 212, "phase": "Steady driving"},
+    {"open_pct": 42, "l_pct": 40, "r_pct": 44, "perclos": 4, "blinks": 0, "closed_s": 0.2, "state": "CLOSED", "gaze": 0.00, "fps": 28.9, "heap_kb": 212, "phase": "Natural blink"},
+    {"open_pct": 95, "l_pct": 96, "r_pct": 94, "perclos": 4, "blinks": 1, "closed_s": 0.0, "state": "ROAD OK", "gaze": 0.01, "fps": 29.5, "heap_kb": 212, "phase": "Blink completed (1)"},
+    {"open_pct": 92, "l_pct": 90, "r_pct": 94, "perclos": 3, "blinks": 1, "closed_s": 0.0, "state": "ROAD OK", "gaze": -0.04, "fps": 29.8, "heap_kb": 211, "phase": "Steady driving"},
+    {"open_pct": 90, "l_pct": 91, "r_pct": 89, "perclos": 3, "blinks": 1, "closed_s": 0.0, "state": "ROAD OK", "gaze": 0.56, "fps": 29.2, "heap_kb": 211, "phase": "Glancing right"},
+    {"open_pct": 89, "l_pct": 88, "r_pct": 90, "perclos": 3, "blinks": 1, "closed_s": 0.0, "state": "OFFROAD", "gaze": 0.62, "fps": 29.0, "heap_kb": 211, "phase": "Eyes off road alert"},
+    {"open_pct": 95, "l_pct": 96, "r_pct": 94, "perclos": 2, "blinks": 1, "closed_s": 0.0, "state": "ROAD OK", "gaze": 0.02, "fps": 29.7, "heap_kb": 211, "phase": "Returned to road"},
+    {"open_pct": 64, "l_pct": 62, "r_pct": 66, "perclos": 6, "blinks": 1, "closed_s": 0.4, "state": "CLOSED", "gaze": 0.01, "fps": 28.8, "heap_kb": 211, "phase": "Eyelid droop onset"},
+    {"open_pct": 45, "l_pct": 44, "r_pct": 46, "perclos": 11, "blinks": 1, "closed_s": 0.9, "state": "WARNING", "gaze": 0.00, "fps": 28.7, "heap_kb": 211, "phase": "WARNING: closure >= 0.8s"},
+    {"open_pct": 38, "l_pct": 37, "r_pct": 39, "perclos": 16, "blinks": 1, "closed_s": 1.3, "state": "WARNING", "gaze": 0.00, "fps": 29.0, "heap_kb": 211, "phase": "WARNING escalating"},
+    {"open_pct": 31, "l_pct": 30, "r_pct": 32, "perclos": 22, "blinks": 1, "closed_s": 1.7, "state": "ALARM", "gaze": 0.00, "fps": 29.1, "heap_kb": 211, "phase": "ALARM: closure >= 1.5s"},
+    {"open_pct": 28, "l_pct": 26, "r_pct": 30, "perclos": 27, "blinks": 1, "closed_s": 2.2, "state": "ALARM", "gaze": 0.00, "fps": 28.9, "heap_kb": 211, "phase": "ALARM: high PERCLOS"},
+    {"open_pct": 24, "l_pct": 23, "r_pct": 25, "perclos": 32, "blinks": 1, "closed_s": 2.7, "state": "EMERGENCY", "gaze": 0.00, "fps": 29.3, "heap_kb": 211, "phase": "EMERGENCY: WAKE UP!"},
+    {"open_pct": 25, "l_pct": 24, "r_pct": 26, "perclos": 35, "blinks": 1, "closed_s": 3.1, "state": "EMERGENCY", "gaze": 0.00, "fps": 29.1, "heap_kb": 211, "phase": "EMERGENCY sustained"},
+    {"open_pct": 88, "l_pct": 89, "r_pct": 87, "perclos": 31, "blinks": 2, "closed_s": 0.0, "state": "ALARM", "gaze": 0.03, "fps": 29.5, "heap_kb": 212, "phase": "Driver woke up (PERCLOS cooling)"},
+    {"open_pct": 95, "l_pct": 94, "r_pct": 96, "perclos": 24, "blinks": 2, "closed_s": 0.0, "state": "WARNING", "gaze": 0.01, "fps": 29.6, "heap_kb": 212, "phase": "Recovering"},
+    {"open_pct": 97, "l_pct": 97, "r_pct": 97, "perclos": 14, "blinks": 2, "closed_s": 0.0, "state": "ROAD OK", "gaze": 0.00, "fps": 29.8, "heap_kb": 212, "phase": "Alert restored"}
+  ]
+}

@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32-CAM Drowsiness Monitor — Offline Presentation Kiosk</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131822;
+      --card: #19202e;
+      --border: #283244;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --ok: #22c55e;
+      --warn: #facc15;
+      --alarm: #fb923c;
+      --emerg: #ef4444;
+      --cyan: #22d3ee;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      min-height: 100vh; display: flex; flex-direction: column;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+      gap: 12px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.3px; }
+    .chip {
+      font-size: 11px; padding: 3px 8px; border-radius: 999px;
+      background: #1d2738; color: var(--cyan); border: 1px solid #2b3f5e;
+    }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    button {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 12px; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: background 0.15s;
+    }
+    button:hover { background: #232d40; }
+    button.active { background: #123347; border-color: var(--cyan); color: var(--cyan); }
+    main {
+      flex: 1; display: grid; grid-template-columns: minmax(320px, 1.45fr) minmax(300px, 1fr);
+      gap: 16px; padding: 16px 20px; max-width: 1280px; width: 100%; margin: 0 auto;
+    }
+    @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .leds { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .led { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #2b3446; box-shadow: inset 0 0 2px #000; }
+    .dot.on-ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.on-cyan { background: var(--cyan); box-shadow: 0 0 8px var(--cyan); }
+    .dot.on-warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+    .dot.on-alarm { background: var(--alarm); box-shadow: 0 0 8px var(--alarm); }
+    .dot.on-emerg { background: var(--emerg); box-shadow: 0 0 10px var(--emerg); }
+    .viewport {
+      position: relative; width: 100%; aspect-ratio: 4 / 3; background: #070a0f;
+      border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
+    }
+    .viewport iframe { width: 100%; height: 100%; border: 0; display: block; }
+    .replay-overlay {
+      position: absolute; inset: 0; display: none; flex-direction: column;
+      align-items: center; justify-content: center; gap: 8px;
+      background: radial-gradient(circle at center, #141c2b 0%, #070a0f 75%);
+      color: var(--muted); text-align: center; padding: 16px;
+    }
+    .replay-overlay strong { font-size: 18px; color: var(--text); }
+    .state-banner {
+      text-align: center; font-size: 26px; font-weight: 800; letter-spacing: 1px;
+      padding: 12px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+    }
+    .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .metric {
+      background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
+    }
+    .metric .label { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+    .metric .val { font-size: 18px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    canvas#sparkline {
+      width: 100%; height: 110px; background: #0a0e15; border-radius: 6px; border: 1px solid var(--border);
+    }
+    .serial {
+      background: #070a0f; border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #94a3b8;
+      height: 110px; overflow-y: auto; line-height: 1.45;
+    }
+    footer {
+      padding: 10px 20px; background: var(--panel); border-top: 1px solid var(--border);
+      font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    }
+    .notice { color: #fcd34d; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>ESP32-CAM Drowsiness Monitor</span>
+      <span class="chip">OFFLINE KIOSK</span>
+      <span class="chip" id="modeBadge">LIVE WEBCAM</span>
+    </div>
+    <div class="controls">
+      <button id="btnLive" class="active">Live Webcam Engine</button>
+      <button id="btnReplay">Recorded Replay (?demo=1)</button>
+      <button id="btnOverlays">Overlays: OFF</button>
+      <button id="btnRecal">Recalibrate</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="leds">
+        <span class="led"><span class="dot on-ok" id="ledPwr"></span>PWR</span>
+        <span class="led"><span class="dot on-cyan" id="ledCam"></span>CAM</span>
+        <span class="led"><span class="dot" id="ledCal"></span>CAL</span>
+        <span class="led"><span class="dot" id="ledWarn"></span>WARN</span>
+        <span class="led"><span class="dot" id="ledAlarm"></span>ALARM</span>
+        <span class="led"><span class="dot" id="ledEmerg"></span>EMERG</span>
+      </div>
+      <div class="viewport">
+        <iframe id="engineFrame" title="Host Inference Engine" allow="camera; microphone" sandbox="allow-scripts allow-same-origin"></iframe>
+        <div class="replay-overlay" id="replayOverlay">
+          <strong>Recorded Replay Active</strong>
+          <span id="replayPhase">Loading deterministic presentation sequence...</span>
+          <span style="font-size:12px;">Switch to "Live Webcam Engine" anytime for real camera capture.</span>
+        </div>
+      </div>
+      <canvas id="sparkline" width="560" height="110"></canvas>
+    </section>
+
+    <section class="panel">
+      <div class="state-banner" id="stateBanner">INIT</div>
+      <div class="grid">
+        <div class="metric"><div class="label">Openness</div><div class="val" id="mOpen">100%</div></div>
+        <div class="metric"><div class="label">L / R Eyes</div><div class="val" id="mLR">100 / 100</div></div>
+        <div class="metric"><div class="label">PERCLOS</div><div class="val" id="mPerclos">0%</div></div>
+        <div class="metric"><div class="label">Closure Dur</div><div class="val" id="mClosed">0.00s</div></div>
+        <div class="metric"><div class="label">Blinks</div><div class="val" id="mBlinks">0</div></div>
+        <div class="metric"><div class="label">Gaze Balance</div><div class="val" id="mGaze">+0.00</div></div>
+        <div class="metric"><div class="label">Engine FPS</div><div class="val" id="mFps">0.0</div></div>
+        <div class="metric"><div class="label">Emul. Heap</div><div class="val" id="mHeap">208 KB</div></div>
+      </div>
+      <div class="serial" id="serialLog"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span class="notice">Note: Inference runs on the host machine (browser/Python backend) while this UI emulates an embedded ESP32-CAM monitor.</span>
+    <span>100% Offline Bundle • Zero External Network Calls</span>
+  </footer>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      let isReplay = params.get("demo") === "1";
+      let overlaysOn = false;
+      let replayTimer = null;
+      let replayFrames = [];
+      let replayIdx = 0;
+      const hist = [];
+
+      const frame = document.getElementById("engineFrame");
+      const replayOverlay = document.getElementById("replayOverlay");
+      const replayPhase = document.getElementById("replayPhase");
+      const modeBadge = document.getElementById("modeBadge");
+      const btnLive = document.getElementById("btnLive");
+      const btnReplay = document.getElementById("btnReplay");
+      const btnOverlays = document.getElementById("btnOverlays");
+      const btnRecal = document.getElementById("btnRecal");
+      const spark = document.getElementById("sparkline");
+      const sctx = spark.getContext("2d");
+      const serialLog = document.getElementById("serialLog");
+
+      const COLORS = {
+        "ROAD OK": "#22c55e", "CALIB": "#22d3ee", "OFFROAD": "#facc15",
+        "CLOSED": "#fb923c", "WARNING": "#facc15", "ALARM": "#fb923c",
+        "EMERGENCY": "#ef4444", "INIT": "#8b9bb4",
+      };
+
+      function logSerial(line) {
+        const div = document.createElement("div");
+        div.textContent = line;
+        serialLog.appendChild(div);
+        while (serialLog.children.length > 40) serialLog.removeChild(serialLog.firstChild);
+        serialLog.scrollTop = serialLog.scrollHeight;
+      }
+
+      function drawSparkline() {
+        const w = spark.width, h = spark.height;
+        sctx.clearRect(0, 0, w, h);
+        sctx.fillStyle = "#0a0e15";
+        sctx.fillRect(0, 0, w, h);
+
+        const thrY = h - (74 / 120) * (h - 14) - 7;
+        sctx.strokeStyle = "rgba(250, 204, 21, 0.7)";
+        sctx.setLineDash([5, 4]);
+        sctx.beginPath(); sctx.moveTo(0, thrY); sctx.lineTo(w, thrY); sctx.stroke();
+        sctx.setLineDash([]);
+
+        if (hist.length < 2) return;
+        sctx.strokeStyle = hist[hist.length - 1] < 74 ? "#ef4444" : "#22d3ee";
+        sctx.lineWidth = 2;
+        sctx.beginPath();
+        hist.forEach((v, i) => {
+          const x = (i / 119) * w;
+          const y = h - (Math.max(0, Math.min(120, v)) / 120) * (h - 14) - 7;
+          if (i === 0) sctx.moveTo(x, y); else sctx.lineTo(x, y);
+        });
+        sctx.stroke();
+      }
+
+      function applyTelemetry(d) {
+        const st = d.state || "INIT";
+        const color = COLORS[st] || "#e6edf7";
+        const banner = document.getElementById("stateBanner");
+        banner.textContent = st === "EMERGENCY" ? "WAKE UP!" : st;
+        banner.style.color = color;
+        banner.style.borderColor = color;
+
+        document.getElementById("mOpen").textContent = `${d.open_pct}%`;
+        document.getElementById("mLR").textContent = `${d.l_pct} / ${d.r_pct}`;
+        document.getElementById("mPerclos").textContent = `${d.perclos}%`;
+        document.getElementById("mClosed").textContent = `${Number(d.closed_s || 0).toFixed(2)}s`;
+        document.getElementById("mBlinks").textContent = String(d.blinks ?? 0);
+        document.getElementById("mGaze").textContent = `${d.gaze >= 0 ? "+" : ""}${Number(d.gaze || 0).toFixed(2)}`;
+        document.getElementById("mFps").textContent = Number(d.fps || 0).toFixed(1);
+        document.getElementById("mHeap").textContent = `${d.heap_kb || 208} KB`;
+
+        document.getElementById("ledCal").className = "dot" + (st === "CALIB" ? " on-cyan" : " on-ok");
+        document.getElementById("ledWarn").className = "dot" + (st === "WARNING" || st === "OFFROAD" ? " on-warn" : "");
+        document.getElementById("ledAlarm").className = "dot" + (st === "ALARM" || st === "CLOSED" ? " on-alarm" : "");
+        document.getElementById("ledEmerg").className = "dot" + (st === "EMERGENCY" ? " on-emerg" : "");
+
+        hist.push(Number(d.open_pct || 0));
+        if (hist.length > 120) hist.shift();
+        drawSparkline();
+
+        logSerial(`[ESP-UI] st=${st} open=${d.open_pct}% (L${d.l_pct}/R${d.r_pct}) percl=${d.perclos}% cl=${Number(d.closed_s || 0).toFixed(2)}s fps=${Number(d.fps || 0).toFixed(1)}`);
+      }
+
+      window.addEventListener("message", (ev) => {
+        if (isReplay || !ev.data) return;
+        if (ev.data.type === "DROWSINESS_TELEMETRY") applyTelemetry(ev.data.payload);
+        else if (ev.data.type === "ENGINE_ERROR") logSerial(`[WARN] ${ev.data.message}`);
+      });
+
+      function stopReplay() {
+        if (replayTimer) { clearInterval(replayTimer); replayTimer = null; }
+      }
+
+      async function startReplay() {
+        stopReplay();
+        isReplay = true;
+        btnReplay.classList.add("active");
+        btnLive.classList.remove("active");
+        modeBadge.textContent = "RECORDED REPLAY";
+        frame.style.display = "none";
+        replayOverlay.style.display = "flex";
+        try {
+          const resp = await fetch("replay_data.json");
+          const data = await resp.json();
+          replayFrames = data.frames || [];
+          replayIdx = 0;
+          replayTimer = setInterval(() => {
+            if (!replayFrames.length) return;
+            const f = replayFrames[replayIdx % replayFrames.length];
+            replayPhase.textContent = f.phase || "Replaying recorded telemetry";
+            applyTelemetry(f);
+            replayIdx++;
+          }, data.interval_ms || 350);
+          logSerial("[DEMO] Loaded offline replay_data.json");
+        } catch (err) {
+          replayPhase.textContent = `Replay load failed: ${err}`;
+        }
+      }
+
+      function startLive() {
+        stopReplay();
+        isReplay = false;
+        btnLive.classList.add("active");
+        btnReplay.classList.remove("active");
+        modeBadge.textContent = "LIVE WEBCAM";
+        replayOverlay.style.display = "none";
+        frame.style.display = "block";
+        const target = `bundle/app.html?overlays=${overlaysOn ? "1" : "0"}`;
+        if (!frame.src.endsWith(target)) frame.src = target;
+        logSerial("[HOST] Loading offline bundle/app.html (overlays hidden by default)");
+      }
+
+      btnLive.addEventListener("click", startLive);
+      btnReplay.addEventListener("click", startReplay);
+      btnOverlays.addEventListener("click", () => {
+        overlaysOn = !overlaysOn;
+        btnOverlays.textContent = `Overlays: ${overlaysOn ? "ON" : "OFF"}`;
+        btnOverlays.classList.toggle("active", overlaysOn);
+        frame.contentWindow?.postMessage({ type: "SET_OVERLAYS", enabled: overlaysOn }, "*");
+      });
+      btnRecal.addEventListener("click", () => {
+        if (isReplay) { replayIdx = 0; logSerial("[DEMO] Replay reset to start"); }
+        else { frame.contentWindow?.postMessage({ type: "RECALIBRATE" }, "*"); logSerial("[HOST] Recalibration triggered"); }
+      });
+
+      if (isReplay) startReplay();
+      else startLive();
+    })();
+  </script>
+</body>
+</html>

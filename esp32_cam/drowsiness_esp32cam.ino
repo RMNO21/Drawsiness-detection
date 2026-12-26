@@ -73,6 +73,10 @@ static const int IH = GH + 1;
 
 // ---------------- Tuning Parameters ----------------
 static const int      CAL_TARGET_SAMPLES   = 16;
+static const float    CAL_MIN_PAIR_SCORE   = 36.0f;  // Reject empty chairs/walls (real eyes ~53-59!)
+static const float    CAL_MIN_TRIPLET      = 12.0f;  // Both eyes must show real dark-iris contrast
+static const float    RECAL_MOVE_PX        = 18.0f;  // New face/position displacement trigger
+static const uint32_t RECAL_MOVE_HOLD_MS   = 2200;   // Sustained move -> auto-recal immediately
 static const uint32_t WARN_CLOSED_MS       = 800;
 static const uint32_t ALARM_CLOSED_MS      = 1500;
 static const uint32_t EMERG_CLOSED_MS      = 2500;
@@ -84,7 +88,7 @@ static const int      PERCLOS_WIN_SAMPLES  = 100;
 static const int      PERCLOS_MIN_SAMPLES  = 16;
 static const int      PERCLOS_WARN_PCT     = 15;
 static const int      PERCLOS_ALARM_PCT    = 25;
-static const uint32_t RECAL_LOST_MS        = 4000;
+static const uint32_t RECAL_LOST_MS        = 3500;
 
 static float          closed_thr_pct       = 74.0f;
 static const float    HYST_GAP_PCT         = 10.0f;
@@ -178,6 +182,9 @@ static uint32_t closed_since_ms = 0, closed_dur_ms = 0;
 static int      closed_frames = 0;
 static uint32_t offroad_since_ms = 0, offroad_dur_ms = 0;
 static uint32_t lost_since_ms = 0;
+static uint32_t moved_since_ms = 0;
+static uint32_t cal_lost_since_ms = 0;
+static float    cal_anchor_lx = 0, cal_anchor_y = 0;
 
 static uint32_t blink_count = 0, blink_ts_ring[32];
 static int      blink_ts_idx = 0, blink_ts_count = 0;
@@ -511,7 +518,7 @@ static void drawStaticUI() {
   tft.setTextColor(COL_CYAN, COL_PANEL);
   tft.setTextSize(1);
   tft.setCursor(8, 8);
-  tft.print("ESP32-CAM v6.0 (SCLERA + GAZE HAAR)");
+  tft.print("ESP32-CAM v6.1 (SCLERA + AUTO-HEAL)");
 
   tft.drawRect(PREV_X - 1, PREV_Y - 1, FRAME_W + 2, FRAME_H + 2, COL_BORDER);
   tft.drawRect(GAZE_X - 1, GAZE_Y - 1, GAZE_W + 2, GAZE_H + 2, COL_BORDER);
@@ -730,18 +737,52 @@ void loop() {
 
   buildIntegralImage();
 
-  // Only re-run full eye-pair scan during calibration OR when eyes are clearly open
+  // Deadlock-free eye-pair scanning:
+  // Always scan during calibration, when open, OR every 3rd frame even if locked closed/stale
   EyePair pair = {pair_locked, (int)sm_lx, (int)sm_rx, (int)sm_ey, sm_ew, sm_eh, 20.0f};
-  if (!calibrated || (!eyes_closed && open_smooth >= 84.0f)) {
+  bool do_scan = !calibrated || (!eyes_closed && open_smooth >= 80.0f) || ((frame_counter % 3) == 0);
+  if (do_scan) {
     EyePair scanned = detectEyePair();
     if (scanned.valid) {
-      pair = scanned;
+      if (!calibrated) {
+        pair = scanned;
+        cal_lost_since_ms = 0;
+      } else {
+        // Detect if a NEW face/position appeared far from the locked anchor (prevents deadlock!)
+        float dx = fabsf((float)scanned.lx - sm_lx) + fabsf((float)scanned.rx - sm_rx);
+        float dy = fabsf((float)scanned.y  - sm_ey);
+        bool moved_far = (scanned.score >= CAL_MIN_PAIR_SCORE) && (dx * 0.5f + dy > RECAL_MOVE_PX);
+        if (moved_far) {
+          if (moved_since_ms == 0) moved_since_ms = now_ms;
+          else if ((now_ms - moved_since_ms) >= RECAL_MOVE_HOLD_MS) {
+            moved_since_ms = 0;
+            startRecal("NEW_FACE_POS");
+            return;
+          }
+        } else {
+          moved_since_ms = 0;
+          if (!eyes_closed && open_smooth >= 80.0f) {
+            pair = scanned;
+          }
+        }
+      }
       lost_since_ms = 0;
     } else if (!calibrated) {
       pair.valid = false;
+      if (cal_lost_since_ms == 0) cal_lost_since_ms = now_ms;
+      else if ((now_ms - cal_lost_since_ms) >= 1500 && cal_count > 0) {
+        // Clear partial background frames if user walked away during calibration
+        cal_count = 0;
+        pair_locked = false;
+      }
     } else {
+      moved_since_ms = 0;
       if (lost_since_ms == 0) lost_since_ms = now_ms;
-      else if ((now_ms - lost_since_ms) >= RECAL_LOST_MS) startRecal("LOST_EYES");
+      else if ((now_ms - lost_since_ms) >= RECAL_LOST_MS) {
+        lost_since_ms = 0;
+        startRecal("LOST_EYES");
+        return;
+      }
     }
   }
 
@@ -756,7 +797,21 @@ void loop() {
     EyeMeasure mr = measureScleraEye(pair.rx, pair.y, pair.ew, pair.eh, mid_thr, true);
 
     if (!calibrated) {
-      if (ml.triplet >= 8.0f && mr.triplet >= 8.0f && pair.score >= 16.0f) {
+      // Strict quality gate: requires real strong eye-pair + stable position!
+      bool strong_pair = (pair.score >= CAL_MIN_PAIR_SCORE &&
+                          ml.triplet >= CAL_MIN_TRIPLET &&
+                          mr.triplet >= CAL_MIN_TRIPLET);
+      if (strong_pair) {
+        if (cal_count == 0) {
+          cal_anchor_lx = (float)pair.lx;
+          cal_anchor_y  = (float)pair.y;
+        } else if (fabsf((float)pair.lx - cal_anchor_lx) > 12.0f ||
+                   fabsf((float)pair.y  - cal_anchor_y)  > 12.0f) {
+          // User moved before calibration finished -> restart cleanly on new spot
+          cal_count = 0;
+          cal_anchor_lx = (float)pair.lx;
+          cal_anchor_y  = (float)pair.y;
+        }
         cal_trip_l[cal_count] = ml.triplet;
         cal_trip_r[cal_count] = mr.triplet;
         cal_scl_l[cal_count]  = ml.sclera_sum;
@@ -771,6 +826,7 @@ void loop() {
           ref_scl_r    = max(12.0f, trimmedMean(cal_scl_r,  CAL_TARGET_SAMPLES, 0.25f, 0.85f));
           ref_mid_luma = trimmedMean(cal_mid_luma, CAL_TARGET_SAMPLES, 0.25f, 0.85f);
           calibrated = true;
+          moved_since_ms = 0;
           Serial.printf(
             "[CAL] LOCKED! L(trip=%.1f scl=%.0f) R(trip=%.1f scl=%.0f) mid=%.0f pair_sc=%.1f\n",
             ref_trip_l, ref_scl_l, ref_trip_r, ref_scl_r, ref_mid_luma, pair.score

@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Drowsiness Detection Engine (Host Runtime)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; background: #0a0d12; overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    #stage { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+    #webcamVideo { display: none; }
+    #outputCanvas { width: 100%; height: 100%; object-fit: cover; display: block; }
+    #engineStatus {
+      position: absolute; left: 8px; bottom: 8px; padding: 3px 8px;
+      border-radius: 4px; font-size: 11px; color: #cbd5e1;
+      background: rgba(10, 13, 18, 0.78); border: 1px solid #263042;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <!-- Original DOM IDs and hooks kept intact for sandboxed iframe hosting -->
+  <div id="stage">
+    <video id="webcamVideo" autoplay playsinline muted></video>
+    <canvas id="outputCanvas" width="320" height="240"></canvas>
+    <div id="engineStatus">Initializing host webcam engine...</div>
+  </div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      // Debug overlays default to HIDDEN in kiosk presentation mode (?overlays=1 to inspect)
+      let showOverlays = params.get("overlays") === "1";
+
+      const video = document.getElementById("webcamVideo");
+      const canvas = document.getElementById("outputCanvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const statusEl = document.getElementById("engineStatus");
+
+      // Offscreen processing canvas (full host CV pipeline stays active even when overlays are hidden)
+      const procCanvas = document.createElement("canvas");
+      procCanvas.width = 160;
+      procCanvas.height = 120;
+      const pctx = procCanvas.getContext("2d", { willReadFrequently: true });
+
+      const W = 160, H = 120;
+      const GW = 80, GH = 60, IW = GW + 1, IH = GH + 1;
+      const integral = new Uint32Array(IW * IH);
+
+      let calCount = 0;
+      const CAL_TARGET = 20;
+      let calibrated = false;
+      const calSamples = [];
+      let refTrip = 20, refScl = 22, refMid = 115;
+
+      let pair = { valid: true, lx: 56, rx: 104, y: 50, ew: 26, eh: 16, score: 0 };
+      let openSmooth = 100, lPct = 100, rPct = 100, gazeSmooth = 0;
+      let eyesClosed = false, closedSince = 0, closedDurSec = 0, closedFrames = 0;
+      let offroadSince = 0, offroadDurSec = 0;
+      let blinks = 0, perclosRing = [], lastFrameTs = performance.now(), fpsSmooth = 0;
+      let warnEp = 0, alarmEp = 0, emergEp = 0, prevState = "ROAD OK";
+      let frameIdx = 0;
+
+      function luma(r, g, b) { return (77 * r + 150 * g + 29 * b) >> 8; }
+      function chroma(r, g, b) { return Math.max(r, g, b) - Math.min(r, g, b); }
+
+      function buildIntegral(data) {
+        integral.fill(0);
+        for (let gy = 0; gy < GH; gy++) {
+          let rowSum = 0;
+          const y0 = gy * 2;
+          for (let gx = 0; gx < GW; gx++) {
+            const x0 = gx * 2;
+            const i0 = (y0 * W + x0) * 4;
+            const i1 = i0 + 4;
+            const i2 = i0 + W * 4;
+            const i3 = i2 + 4;
+            const avg = (
+              luma(data[i0], data[i0 + 1], data[i0 + 2]) +
+              luma(data[i1], data[i1 + 1], data[i1 + 2]) +
+              luma(data[i2], data[i2 + 1], data[i2 + 2]) +
+              luma(data[i3], data[i3 + 1], data[i3 + 2])
+            ) >> 2;
+            rowSum += avg;
+            integral[(gy + 1) * IW + (gx + 1)] = integral[gy * IW + (gx + 1)] + rowSum;
+          }
+        }
+      }
+
+      function boxMean(x0, y0, x1, y1) {
+        x0 = Math.max(0, x0); y0 = Math.max(0, y0);
+        x1 = Math.min(GW, x1); y1 = Math.min(GH, y1);
+        if (x1 <= x0 || y1 <= y0) return 0;
+        const s = integral[y1 * IW + x1] - integral[y0 * IW + x1] - integral[y1 * IW + x0] + integral[y0 * IW + x0];
+        return s / ((x1 - x0) * (y1 - y0));
+      }
+
+      function evalEyeHaar(cx, cy, hw, hh) {
+        const iris = boxMean(cx - hw, cy - hh, cx + hw, cy + hh);
+        const left = boxMean(cx - hw * 2 - 1, cy - hh, cx - hw, cy + hh);
+        const right = boxMean(cx + hw, cy - hh, cx + hw * 2 + 1, cy + hh);
+        const cheek = boxMean(cx - hw * 2, cy + hh + 1, cx + hw * 2, cy + hh * 2 + 2);
+        let sc = (0.5 * (left + right) - iris) * 1.4 + (cheek - iris) * 0.65;
+        if (left < iris + 2 || right < iris + 2) sc *= 0.4;
+        return sc;
+      }
+
+      function detectEyePair() {
+        let best = { valid: false, lx: 56, rx: 104, y: 50, ew: 26, eh: 16, score: 0 };
+        for (const [hw, hh] of [[2, 1], [3, 2]]) {
+          const minD = hw * 6, maxD = hw * 11;
+          for (let gy = 12; gy <= 42; gy += 2) {
+            const row = new Float32Array(GW);
+            for (let gx = 8; gx < GW - 8; gx += 2) row[gx] = evalEyeHaar(gx, gy, hw, hh);
+            for (let lx = 10; lx < GW - 24; lx += 2) {
+              if (row[lx] < 6) continue;
+              for (let rx = lx + minD; rx <= Math.min(GW - 10, lx + maxD); rx += 2) {
+                if (row[rx] < 6) continue;
+                const centerPen = Math.abs(0.5 * (lx + rx) - GW * 0.5) * 0.14;
+                const sym = Math.min(row[lx], row[rx]) * 1.15 + 0.5 * (row[lx] + row[rx]) * 0.85 - centerPen;
+                if (sym > best.score) {
+                  best = { valid: true, lx: lx * 2, rx: rx * 2, y: gy * 2, ew: (hw * 4 + 2) * 2, eh: (hh * 2 + 2) * 2, score: sym };
+                }
+              }
+            }
+          }
+        }
+        return best.score >= 16 ? best : { ...best, valid: false };
+      }
+
+      function measureEye(data, cx, cy, ew, eh, midThr) {
+        const hw = Math.max(8, ew >> 1), hh = Math.max(5, eh >> 1);
+        const ihw = Math.max(2, Math.floor(hw / 3));
+        let irisSum = 0, irisN = 0, lHits = 0, lN = 0, lSum = 0, rHits = 0, rN = 0, rSum = 0;
+        const pts = [];
+        for (let y = Math.max(0, cy - hh); y <= Math.min(H - 1, cy + hh); y++) {
+          for (let x = Math.max(0, cx - hw); x <= Math.min(W - 1, cx + hw); x++) {
+            const idx = (y * W + x) * 4;
+            const lv = luma(data[idx], data[idx + 1], data[idx + 2]);
+            const ch = chroma(data[idx], data[idx + 1], data[idx + 2]);
+            const dx = x - cx;
+            if (Math.abs(dx) <= ihw && Math.abs(y - cy) <= Math.max(2, hh >> 1)) {
+              irisSum += lv; irisN++;
+            } else if (dx < -ihw) {
+              lN++; lSum += lv;
+              if (lv >= midThr && ch <= 48) { lHits++; pts.push([x, y]); }
+            } else if (dx > ihw) {
+              rN++; rSum += lv;
+              if (lv >= midThr && ch <= 48) { rHits++; pts.push([x, y]); }
+            }
+          }
+        }
+        const irisL = irisN ? irisSum / irisN : 80;
+        const wingL = lN ? lSum / lN : irisL;
+        const wingR = rN ? rSum / rN : irisL;
+        const sclL = lN ? (100 * lHits) / lN : 0;
+        const sclR = rN ? (100 * rHits) / rN : 0;
+        return {
+          triplet: Math.max(0, 0.5 * (wingL + wingR) - irisL),
+          sclSum: sclL + sclR,
+          gaze: (sclL - sclR) / Math.max(10, sclL + sclR),
+          mid: 0.5 * (irisL + 0.5 * (wingL + wingR)),
+          scleraPts: pts,
+        };
+      }
+
+      function resetCalibration() {
+        calibrated = false;
+        calCount = 0;
+        calSamples.length = 0;
+        eyesClosed = false;
+        closedDurSec = 0;
+        closedFrames = 0;
+        offroadSince = 0;
+        offroadDurSec = 0;
+        perclosRing = [];
+        prevState = "ROAD OK";
+      }
+
+      window.addEventListener("message", (ev) => {
+        if (!ev.data || typeof ev.data !== "object") return;
+        if (ev.data.type === "SET_OVERLAYS") {
+          showOverlays = Boolean(ev.data.enabled);
+        } else if (ev.data.type === "RECALIBRATE") {
+          resetCalibration();
+        }
+      });
+
+      function tick() {
+        if (video.readyState >= 2) {
+          const now = performance.now();
+          const dt = Math.max(1, now - lastFrameTs);
+          lastFrameTs = now;
+          fpsSmooth = fpsSmooth ? fpsSmooth * 0.85 + (1000 / dt) * 0.15 : 1000 / dt;
+          frameIdx++;
+
+          pctx.drawImage(video, 0, 0, W, H);
+          const img = pctx.getImageData(0, 0, W, H);
+          buildIntegral(img.data);
+
+          if (!calibrated || (!eyesClosed && openSmooth >= 82) || frameIdx % 4 === 0) {
+            const scanned = detectEyePair();
+            if (scanned.valid) {
+              pair = {
+                valid: true,
+                lx: Math.round(pair.lx * 0.7 + scanned.lx * 0.3),
+                rx: Math.round(pair.rx * 0.7 + scanned.rx * 0.3),
+                y: Math.round(pair.y * 0.7 + scanned.y * 0.3),
+                ew: scanned.ew,
+                eh: scanned.eh,
+                score: scanned.score,
+              };
+            }
+          }
+
+          const midThr = calibrated ? refMid : boxMean(pair.lx / 2 - 4, pair.y / 2 - 3, pair.rx / 2 + 4, pair.y / 2 + 3) + 6;
+          const ml = measureEye(img.data, pair.lx, pair.y, pair.ew, pair.eh, midThr);
+          const mr = measureEye(img.data, pair.rx, pair.y, pair.ew, pair.eh, midThr);
+
+          let state = "ROAD OK";
+          if (!calibrated) {
+            state = "CALIB";
+            if (pair.valid && ml.triplet >= 8 && mr.triplet >= 8) {
+              calSamples.push({ t: 0.5 * (ml.triplet + mr.triplet), s: 0.5 * (ml.sclSum + mr.sclSum), m: 0.5 * (ml.mid + mr.mid) });
+              calCount = calSamples.length;
+              if (calCount >= CAL_TARGET) {
+                refTrip = Math.max(10, calSamples.reduce((a, b) => a + b.t, 0) / calCount);
+                refScl = Math.max(12, calSamples.reduce((a, b) => a + b.s, 0) / calCount);
+                refMid = calSamples.reduce((a, b) => a + b.m, 0) / calCount;
+                calibrated = true;
+              }
+            }
+          } else {
+            lPct = Math.min(125, (0.55 * (ml.triplet / refTrip) + 0.45 * (ml.sclSum / refScl)) * 100);
+            rPct = Math.min(125, (0.55 * (mr.triplet / refTrip) + 0.45 * (mr.sclSum / refScl)) * 100);
+            openSmooth = 0.65 * (0.5 * (lPct + rPct)) + 0.35 * openSmooth;
+            gazeSmooth = 0.5 * (0.5 * (ml.gaze + mr.gaze)) + 0.5 * gazeSmooth;
+
+            if (!eyesClosed && openSmooth < 74) {
+              eyesClosed = true; closedSince = now; closedDurSec = 0; closedFrames = 1;
+            } else if (eyesClosed) {
+              if (openSmooth > 84) {
+                const dur = now - closedSince;
+                if (closedFrames >= 2 && dur >= 60 && dur <= 900) blinks++;
+                eyesClosed = false; closedDurSec = 0; closedFrames = 0;
+              } else {
+                closedDurSec = (now - closedSince) / 1000; closedFrames++;
+              }
+            }
+
+            if (!eyesClosed && Math.abs(gazeSmooth) >= 0.48) {
+              if (!offroadSince) offroadSince = now;
+              offroadDurSec = (now - offroadSince) / 1000;
+            } else {
+              offroadSince = 0; offroadDurSec = 0;
+            }
+
+            perclosRing.push(eyesClosed ? 1 : 0);
+            if (perclosRing.length > 120) perclosRing.shift();
+            const perclos = Math.round((perclosRing.reduce((a, b) => a + b, 0) / perclosRing.length) * 100);
+
+            if (closedDurSec >= 2.5) state = "EMERGENCY";
+            else if (closedDurSec >= 1.5 || (perclosRing.length >= 25 && perclos >= 25)) state = "ALARM";
+            else if (closedDurSec >= 0.8 || (perclosRing.length >= 25 && perclos >= 15)) state = "WARNING";
+            else if (offroadDurSec >= 1.2) state = "OFFROAD";
+            else if (eyesClosed) state = "CLOSED";
+
+            if (state !== prevState) {
+              if (state === "WARNING") warnEp++;
+              else if (state === "ALARM") alarmEp++;
+              else if (state === "EMERGENCY") emergEp++;
+            }
+            prevState = state;
+          }
+
+          // Render clean webcam view (NO landmarks/boxes unless explicitly enabled!)
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+          if (showOverlays && pair.valid) {
+            const sx = canvas.width / W, sy = canvas.height / H;
+            ctx.strokeStyle = eyesClosed ? "#ef4444" : "#22d3ee";
+            ctx.lineWidth = 2;
+            ctx.strokeRect((pair.lx - pair.ew / 2) * sx, (pair.y - pair.eh / 2) * sy, pair.ew * sx, pair.eh * sy);
+            ctx.strokeRect((pair.rx - pair.ew / 2) * sx, (pair.y - pair.eh / 2) * sy, pair.ew * sx, pair.eh * sy);
+            ctx.fillStyle = "rgba(34, 197, 94, 0.85)";
+            for (const [px, py] of [...ml.scleraPts, ...mr.scleraPts]) {
+              ctx.fillRect(px * sx, py * sy, sx, sy);
+            }
+          }
+
+          const perclosVal = perclosRing.length
+            ? Math.round((perclosRing.reduce((a, b) => a + b, 0) / perclosRing.length) * 100)
+            : 0;
+
+          statusEl.textContent = showOverlays ? "Host Engine • Debug Overlays ON" : "Host Engine • Clean Feed";
+          window.parent.postMessage({
+            type: "DROWSINESS_TELEMETRY",
+            payload: {
+              open_pct: Math.round(openSmooth),
+              l_pct: Math.round(lPct),
+              r_pct: Math.round(rPct),
+              perclos: perclosVal,
+              blinks,
+              closed_s: Number(closedDurSec.toFixed(2)),
+              state,
+              gaze: Number(gazeSmooth.toFixed(2)),
+              fps: Number(fpsSmooth.toFixed(1)),
+              heap_kb: 208,
+              warn_ep: warnEp,
+              alarm_ep: alarmEp,
+              emerg_ep: emergEp,
+              calibrated,
+              cal_progress: `${calCount}/${CAL_TARGET}`,
+              overlays: showOverlays,
+            },
+          }, "*");
+        }
+        requestAnimationFrame(tick);
+      }
+
+      navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240, facingMode: "user" }, audio: false })
+        .then((stream) => {
+          video.srcObject = stream;
+          statusEl.textContent = "Host webcam active (overlays hidden)";
+          requestAnimationFrame(tick);
+        })
+        .catch((err) => {
+          statusEl.textContent = `Webcam unavailable (${err.name}) — switch to Recorded Replay (?demo=1)`;
+          window.parent.postMessage({ type: "ENGINE_ERROR", message: String(err) }, "*");
+        });
+    })();
+  </script>
+</body>
+</html>

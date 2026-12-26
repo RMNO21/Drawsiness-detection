@@ -1,0 +1,11 @@
+{
+  "bundle_version": "1.0.0",
+  "generated_at": "2026-12-26T17:46:37.020452+00:00",
+  "input_source": "/home/kali/Documents/Drawsiness-detection/offline_demo/engine_app.html",
+  "output_html": "app.html",
+  "output_sha256": "0372206f6c39b27df56cca8fc30f546f66ac7d406f249afa225c1a991a6d24ac",
+  "localized_count": 0,
+  "missing_count": 0,
+  "localized_assets": [],
+  "missing_assets": []
+}
