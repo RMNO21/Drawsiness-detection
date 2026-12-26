@@ -1,24 +1,28 @@
 /*
- * Driver Drowsiness Detection System — ESP32-CAM v3.0 (YCbCr + Eye-Aperture EAR Proxy)
- * Target: AI-Thinker ESP32-CAM (OV2640) + ILI9341 320x240 SPI TFT
+ * Driver Drowsiness Detection System — ESP32-CAM v4.0
+ * (Open-Eye Reference Lock + Fixed-Threshold Pupil/Sclera Ratio)
  *
- * Completely redesigned detection algorithm (replacing weak fixed-box edge heuristic):
- *   1. YCbCr Skin-Color Face Tracking (80x60 subsampled, lighting-robust):
- *      Tracks actual face bounding box (fx, fy, fw, fh) across position & scale.
- *   2. Anatomy-Guided Dual-Eye / Pupil Localization (eyebrow-resistant):
- *      Searches upper-face left/right halves using dark-pupil surrounded by
- *      brighter sclera/skin, locking onto actual eye centers (not eyebrows!).
- *   3. Multi-Feature Embedded EAR Proxy (0..100 Openness Score):
- *      - Vertical/Horizontal dark iris aperture ratio (v_span / h_span)
- *      - Adaptive dark-iris pixel ratio relative to local bright percentile
- *      - Local eye-box luma contrast (high when white sclera + dark pupil visible)
- *      Uses bilateral fusion (0.6 * avg + 0.4 * min) for stability.
- *   4. Differential TFT Rendering:
- *      Updates only the new sparkline column + throttled telemetry text
- *      for dramatically higher FPS and fewer SPI stalls.
- *   5. Ultra-Low-RAM:
- *      Static state < 2 KB; single RGB565 buffer allocated once after cam init
- *      (works reliably even with PSRAM = 0 B in Velxio simulator).
+ * Why v4.0 fixes closed-eye detection completely vs v3.0:
+ *   - BUG FIXED #1 (Self-defeating adaptive threshold):
+ *     v3.0 recomputed `dark_thr` from the CLOSED eyelid's own `std_luma`,
+ *     so closing your eyes shrunk `std_luma` and still counted lash shadows
+ *     as "open pupil pixels". v4.0 locks `fixed_pupil_thr`, `ref_range`,
+ *     and `ref_dark_frac` during OPEN-eye calibration and compares every
+ *     subsequent frame directly against that frozen open-eye reference!
+ *   - BUG FIXED #2 (Eyebrow jumping when eyes close):
+ *     When eyes close, dark pupils vanish. v3.0 re-ran `locateEyeCenter()`
+ *     every frame and jumped UP onto eyebrows. v4.0 FREEZES eye anchors
+ *     whenever eyes are below 88% of open baseline!
+ *   - BUG FIXED #3 (Low-FPS blink/ratio calibration):
+ *     Displays live `OPEN RATIO %` relative to calibrated open eyes
+ *     (100% = open, drops sharply below 78% when eyelids close), with
+ *     clean hysteresis (reopen > 86%) and FPS-aware blink gating.
+ *
+ * Pinout (matches Velxio ESP32-CAM + ILI9341 example):
+ *   OV2640:  PWDN=32, RESET=-1, XCLK=0, SIOD=26, SIOC=27,
+ *            Y9..Y2=35,34,39,36,21,19,18,5, VSYNC=25, HREF=23, PCLK=22
+ *   ILI9341: CS=15, DC=14, RST=2, MOSI=13, SCK=12 (VSPI)
+ *   Alerts:  Flash LED=4, Optional Buzzer=16
  */
 
 #include <Arduino.h>
@@ -47,16 +51,14 @@
 #define HREF_GPIO_NUM     23
 #define PCLK_GPIO_NUM     22
 
-// ILI9341 320x240 SPI TFT (Velxio pre-wired VSPI)
 #define TFT_CS            15
 #define TFT_DC            14
 #define TFT_RST            2
 #define TFT_MOSI          13
 #define TFT_SCK           12
 
-// Alert outputs
-#define ALERT_LED_PIN      4   // Onboard flash LED
-#define BUZZER_PIN        16   // Optional buzzer on free broken-out pin
+#define ALERT_LED_PIN      4
+#define BUZZER_PIN        16
 #define ENABLE_FLASH_ALERT 1
 
 // ---------------- Constants ----------------
@@ -64,25 +66,25 @@ static const int FRAME_W = 160;
 static const int FRAME_H = 120;
 static const int NUM_PIXELS = FRAME_W * FRAME_H;
 
-// Tuned for responsive real-world + simulator testing
-static const int      MIN_SKIN_PIXELS      = 120;    // on 80x60 grid (4800 total)
-static const int      CALIBRATION_SAMPLES  = 15;     // Fast robust trimmed-mean cal
+static const int      MIN_SKIN_PIXELS      = 90;
+static const int      CALIBRATION_SAMPLES  = 12;     // Fast open-eye baseline lock
+
+// Intuitive % thresholds relative to YOUR calibrated open eyes (100% = open)
+static const float    CLOSED_THR_PCT       = 78.0f;  // Below 78% -> CLOSED
+static const float    REOPEN_THR_PCT       = 86.0f;  // Above 86% -> OPEN (hysteresis)
+static const float    TRACK_UNLOCK_PCT     = 88.0f;  // Only drift eye box when clearly open
+
 static const uint32_t BLINK_MIN_MS         = 60;
-static const uint32_t BLINK_MAX_MS         = 550;
-static const int      BLINK_MIN_FRAMES     = 2;
+static const uint32_t BLINK_MAX_MS         = 900;
 static const uint32_t WARN_CLOSED_MS       = 800;
 static const uint32_t ALARM_CLOSED_MS      = 1500;
 static const uint32_t EMERG_CLOSED_MS      = 2500;
 static const int      PERCLOS_WIN_SAMPLES  = 120;
-static const int      PERCLOS_MIN_SAMPLES  = 20;
+static const int      PERCLOS_MIN_SAMPLES  = 16;
 static const int      PERCLOS_WARN_PCT     = 15;
 static const int      PERCLOS_ALARM_PCT    = 25;
 
-// Threshold ratios relative to calibrated open-eye baseline
-static const float    THR_RATIO            = 0.62f;  // < 62% of open baseline = closed
-static const float    HYST_RATIO           = 0.10f;  // reopen hysteresis band
-
-// TFT layout (320x240 landscape)
+// TFT layout
 static const int DISP_W  = 320;
 static const int PREV_X  = 8;
 static const int PREV_Y  = 30;
@@ -116,16 +118,21 @@ struct FaceBox {
   int x, y, w, h;
 };
 
-struct EyePoint {
-  int cx, cy;
-  int rw, rh;
+struct EyeRef {
+  int   cx, cy;           // Anchored pupil center
+  int   rw, rh;           // Tight inner eye box size
+  float fixed_pupil_thr;  // Frozen open-eye dark threshold (NEVER shifts on closure!)
+  float ref_dark_frac;    // Open-eye dark pixel fraction
+  float ref_range;        // Open-eye dynamic range (p90 - p10)
+  float ref_contrast;     // Open-eye cheek-minus-pupil darkness drop
 };
 
-struct EyeScore {
-  float total;       // 0..100 fused openness
-  float ear_proxy;   // v_span / h_span
-  float dark_ratio;  // fraction of dark iris/pupil pixels
-  float contrast;    // local stddev proxy
+struct EyeRaw {
+  float dark_frac;        // Fraction below fixed_pupil_thr
+  float range;            // p90 - p10
+  float darkness;         // cheek_luma - p10
+  float p10;
+  float p90;
 };
 
 // ---------------- Static State (< 2 KB DRAM) ----------------
@@ -133,27 +140,27 @@ static SPIClass tftSPI(VSPI);
 static Adafruit_ILI9341 tft = Adafruit_ILI9341(&tftSPI, TFT_DC, TFT_CS, TFT_RST);
 static uint16_t* rgb565_buf = nullptr;
 
-// Face tracking EMA state
 static bool  face_locked = false;
 static float sm_fx = 36, sm_fy = 16, sm_fw = 88, sm_fh = 92;
-
-// Eye tracking EMA state
-static int sm_lx = 58, sm_ly = 48, sm_rx = 102, sm_ry = 48;
-
-// Histogram buffers for 80x60 YCbCr skin segmentation (280 B total)
 static uint8_t skin_col[80];
 static uint8_t skin_row[60];
 
-// Calibration & eye state
-static bool     cam_ready = false;
-static bool     calibrated = false;
-static int      cal_count = 0;
-static float    cal_vals[CALIBRATION_SAMPLES];
-static float    open_baseline = 55.0f;
-static float    open_thr = 34.0f;
-static float    open_hyst = 5.5f;
-static float    score_smooth = 0.0f;
-static float    last_ear_l = 0.0f, last_ear_r = 0.0f;
+static EyeRef eyeL = {58, 48, 18, 12, 60.0f, 0.30f, 60.0f, 40.0f};
+static EyeRef eyeR = {102, 48, 18, 12, 60.0f, 0.30f, 60.0f, 40.0f};
+
+// Calibration accumulators
+static bool  cam_ready = false;
+static bool  calibrated = false;
+static int   cal_count = 0;
+static float cal_l_rg = 0, cal_l_dk = 0, cal_l_p10 = 0, cal_l_p90 = 0;
+static float cal_r_rg = 0, cal_r_dk = 0, cal_r_p10 = 0, cal_r_p90 = 0;
+static float cal_cheek = 0;
+
+// Live ratios (0..140%, 100% = open eyes)
+static float ratio_l_pct = 100.0f;
+static float ratio_r_pct = 100.0f;
+static float ratio_pct   = 100.0f;
+static float ratio_smooth = 100.0f;
 
 static bool     eyes_closed = false;
 static uint32_t closed_since_ms = 0;
@@ -176,18 +183,17 @@ static uint32_t emerg_episodes = 0;
 static DrowsinessLevel current_level = LVL_NORMAL;
 static DrowsinessLevel prev_level = LVL_NORMAL;
 
-// Differential sparkline cursor
 static int      graph_x = 0;
 static uint32_t last_hud_ms = 0;
 static uint32_t last_serial_ms = 0;
 static uint32_t frame_counter = 0;
 static uint32_t fps_frames = 0;
 static uint32_t fps_timer_ms = 0;
-static float    current_fps = 0.0f;
+static float    current_fps = 2.0f;
 static uint32_t last_alert_toggle_ms = 0;
 static bool     alert_pin_state = false;
 
-// ---------------- Fast Pixel Conversion Helpers ----------------
+// ---------------- Pixel Helpers ----------------
 static inline void rgb565ToRGB(uint16_t p, int &r, int &g, int &b) {
   r = ((p >> 11) & 0x1F) << 3;
   g = ((p >> 5)  & 0x3F) << 2;
@@ -205,13 +211,12 @@ static inline uint8_t pixelLuma(int x, int y) {
 static inline bool isSkinPixel(uint16_t p) {
   int r, g, b;
   rgb565ToRGB(p, r, g, b);
-  // Fast integer BT.601 YCbCr
-  int y  = (77 * r + 150 * g + 29 * b) >> 8;
-  if (y < 40 || y > 245) return false;
+  int y = (77 * r + 150 * g + 29 * b) >> 8;
+  if (y < 45 || y > 240) return false;
   int cb = 128 + ((-43 * r - 85 * g + 128 * b) >> 8);
   int cr = 128 + ((128 * r - 107 * g - 21 * b) >> 8);
-  // Inclusive skin cluster across lighting & skin tones
-  return (cb >= 75 && cb <= 130 && cr >= 131 && cr <= 178);
+  // Tighter Cr reduces warm-wall leakage while covering natural skin tones
+  return (cb >= 77 && cb <= 127 && cr >= 135 && cr <= 173);
 }
 
 static inline const char* levelName(DrowsinessLevel lvl) {
@@ -232,7 +237,7 @@ static inline uint16_t levelColor(DrowsinessLevel lvl) {
   }
 }
 
-// ---------------- Stage 1: YCbCr Face Bounding Box Tracker ----------------
+// ---------------- Stage 1: YCbCr Face Box ----------------
 static FaceBox detectFace() {
   memset(skin_col, 0, sizeof(skin_col));
   memset(skin_row, 0, sizeof(skin_row));
@@ -250,225 +255,152 @@ static FaceBox detectFace() {
   }
 
   FaceBox fb = {false, 0, 0, 0, 0};
-  if (total_skin < MIN_SKIN_PIXELS) {
-    return fb;
-  }
+  if (total_skin < MIN_SKIN_PIXELS) return fb;
 
-  // Find peak column & row density to reject small background patches
   int max_c = 0, max_r = 0;
   for (int gx = 0; gx < 80; gx++) if (skin_col[gx] > max_c) max_c = skin_col[gx];
   for (int gy = 0; gy < 60; gy++) if (skin_row[gy] > max_r) max_r = skin_row[gy];
 
-  int c_thr = (max_c * 28) / 100;
-  int r_thr = (max_r * 28) / 100;
-  if (c_thr < 4) c_thr = 4;
-  if (r_thr < 4) r_thr = 4;
+  int c_thr = max(4, (max_c * 35) / 100);
+  int r_thr = max(4, (max_r * 35) / 100);
 
-  // Find longest contiguous run exceeding threshold (isolates main face blob)
   int best_cs = 0, best_ce = 0, cur_s = -1;
   for (int gx = 0; gx < 80; gx++) {
     if (skin_col[gx] >= c_thr) {
       if (cur_s < 0) cur_s = gx;
       if (gx - cur_s > best_ce - best_cs) { best_cs = cur_s; best_ce = gx; }
-    } else {
-      cur_s = -1;
-    }
+    } else cur_s = -1;
   }
-
   int best_rs = 0, best_re = 0;
   cur_s = -1;
   for (int gy = 0; gy < 60; gy++) {
     if (skin_row[gy] >= r_thr) {
       if (cur_s < 0) cur_s = gy;
       if (gy - cur_s > best_re - best_rs) { best_rs = cur_s; best_re = gy; }
-    } else {
-      cur_s = -1;
-    }
+    } else cur_s = -1;
   }
 
-  int x = best_cs * 2;
-  int y = best_rs * 2;
+  int x = best_cs * 2, y = best_rs * 2;
   int w = (best_ce - best_cs + 1) * 2;
   int h = (best_re - best_rs + 1) * 2;
-
-  if (w < 36 || h < 42) return fb;
-
-  // Clamp aspect ratio to plausible human face bounds (avoid neck/chest bloat)
-  int max_h = (w * 155) / 100;
+  if (w < 34 || h < 40) return fb;
+  int max_h = (w * 150) / 100;
   if (h > max_h) h = max_h;
 
-  // Smooth tracking
   if (!face_locked) {
     sm_fx = x; sm_fy = y; sm_fw = w; sm_fh = h;
     face_locked = true;
   } else {
-    sm_fx = 0.70f * sm_fx + 0.30f * x;
-    sm_fy = 0.70f * sm_fy + 0.30f * y;
-    sm_fw = 0.75f * sm_fw + 0.25f * w;
-    sm_fh = 0.75f * sm_fh + 0.25f * h;
+    sm_fx = 0.72f * sm_fx + 0.28f * x;
+    sm_fy = 0.72f * sm_fy + 0.28f * y;
+    sm_fw = 0.78f * sm_fw + 0.22f * w;
+    sm_fh = 0.78f * sm_fh + 0.22f * h;
   }
 
-  fb.valid = true;
-  fb.x = (int)sm_fx;
-  fb.y = (int)sm_fy;
-  fb.w = (int)sm_fw;
-  fb.h = (int)sm_fh;
+  fb = {true, (int)sm_fx, (int)sm_fy, (int)sm_fw, (int)sm_fh};
   return fb;
 }
 
-// ---------------- Stage 2: Eyebrow-Resistant Eye Center Locator ----------------
-// Finds the dark pupil/eye valley inside an anatomical eye search box by
-// scoring dark center pixels flanked horizontally by brighter sclera/skin.
-static EyePoint locateEyeCenter(int sx, int sy, int sw, int sh, int prev_cx, int prev_cy) {
-  int rw = (sw * 60) / 100;
-  int rh = (sh * 62) / 100;
-  if (rw < 14) rw = 14; if (rw > 34) rw = 34;
-  if (rh < 10) rh = 10; if (rh > 22) rh = 22;
+// ---------------- Stage 2: Pupil Center Finder (Only Runs When Open!) ----------------
+static void locateEyeCenter(const FaceBox &face, bool is_left, EyeRef &ref) {
+  int sy = face.y + (face.h * 28) / 100;
+  int sh = (face.h * 24) / 100;
+  int sx = face.x + (is_left ? (face.w * 14) / 100 : (face.w * 52) / 100);
+  int sw = (face.w * 34) / 100;
 
-  int best_x = prev_cx;
-  int best_y = prev_cy;
-  float best_score = -1e9f;
+  int x0 = max(5, sx + 2), x1 = min(FRAME_W - 6, sx + sw - 2);
+  int y0 = max(5, sy + 2), y1 = min(FRAME_H - 6, sy + sh - 2);
 
-  int x0 = sx + 3, x1 = sx + sw - 4;
-  int y0 = sy + 2, y1 = sy + sh - 3;
-  if (x0 < 4) x0 = 4;
-  if (x1 >= FRAME_W - 4) x1 = FRAME_W - 5;
-  if (y0 < 4) y0 = 4;
-  if (y1 >= FRAME_H - 4) y1 = FRAME_H - 5;
+  int best_x = ref.cx, best_y = ref.cy;
+  float best_sc = -1e9f;
 
   for (int y = y0; y <= y1; y += 2) {
     for (int x = x0; x <= x1; x += 2) {
-      // Dark pupil core (3x3 average approximation via 5-tap cross)
       int core = (pixelLuma(x, y) * 2 + pixelLuma(x - 1, y) + pixelLuma(x + 1, y) +
                   pixelLuma(x, y - 1) + pixelLuma(x, y + 1)) / 6;
-      // Left & right flank (bright sclera / cheek / nose bridge)
       int flank = (pixelLuma(x - 5, y) + pixelLuma(x + 5, y)) / 2;
-      // Lower skin cheek reference (distinguishes eye from eyebrow higher up)
-      int below = pixelLuma(x, y + 5);
-      // Slight penalty near very top border to suppress eyebrow attraction
-      int top_pen = (y - y0 < 3) ? 10 : 0;
-
-      float sc = (float)(flank - core) * 1.3f + (float)(below - core) * 0.7f - (float)top_pen;
-      if (sc > best_score) {
-        best_score = sc;
-        best_x = x;
-        best_y = y;
-      }
+      int below = pixelLuma(x, y + 6);
+      int top_pen = (y - y0 < 3) ? 12 : 0;
+      float sc = (float)(flank - core) * 1.4f + (float)(below - core) * 0.8f - (float)top_pen;
+      if (sc > best_sc) { best_sc = sc; best_x = x; best_y = y; }
     }
   }
 
-  // Smooth eye anchor so tracking stays rock steady
-  int cx = (prev_cx * 2 + best_x) / 3;
-  int cy = (prev_cy * 2 + best_y) / 3;
-  // Keep inside search box
-  if (cx < x0) cx = x0; if (cx > x1) cx = x1;
-  if (cy < y0) cy = y0; if (cy > y1) cy = y1;
-  return {cx, cy, rw, rh};
+  // Smooth slowly during open-eye calibration/tracking
+  ref.cx = (ref.cx * 2 + best_x) / 3;
+  ref.cy = (ref.cy * 2 + best_y) / 3;
+  ref.rw = max(14, min(26, (sw * 52) / 100));
+  ref.rh = max(10, min(16, (sh * 58) / 100));
 }
 
-// ---------------- Stage 3: Multi-Feature Embedded EAR Proxy ----------------
-static EyeScore scoreEye(const EyePoint &ep) {
-  int x0 = ep.cx - ep.rw / 2;
-  int y0 = ep.cy - ep.rh / 2;
-  int x1 = x0 + ep.rw;
-  int y1 = y0 + ep.rh;
-  if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
-  if (x1 >= FRAME_W) x1 = FRAME_W - 1;
-  if (y1 >= FRAME_H) y1 = FRAME_H - 1;
+// Reference skin luminance sampled cleanly from cheek/nose bridge below eyes
+static float sampleCheekLuma(const FaceBox &face) {
+  int cy = min(FRAME_H - 5, face.y + (face.h * 60) / 100);
+  int cx = max(8, min(FRAME_W - 9, face.x + face.w / 2));
+  uint32_t sum = 0;
+  int n = 0;
+  for (int y = cy - 4; y <= cy + 4; y += 2) {
+    for (int x = cx - 10; x <= cx + 10; x += 2) {
+      sum += pixelLuma(x, y);
+      n++;
+    }
+  }
+  return n > 0 ? (float)sum / (float)n : 140.0f;
+}
 
-  int w = x1 - x0 + 1;
-  int h = y1 - y0 + 1;
-  if (w < 6 || h < 6) return {0.0f, 0.0f, 0.0f, 0.0f};
+// ---------------- Stage 3: Fixed-Reference Eye Measurement ----------------
+static EyeRaw measureEye(const EyeRef &ref, float cheek_luma, float dark_thr_override) {
+  int x0 = max(0, ref.cx - ref.rw / 2);
+  int y0 = max(0, ref.cy - ref.rh / 2);
+  int x1 = min(FRAME_W - 1, x0 + ref.rw - 1);
+  int y1 = min(FRAME_H - 1, y0 + ref.rh - 1);
 
-  // Compute local luminance histogram (16 bins) to find adaptive dark threshold
-  // Relative to bright percentile (sclera/skin), lighting-invariant!
-  uint16_t hist[16] = {0};
-  uint32_t sum = 0, sq = 0;
-  int count = w * h;
+  uint16_t hist[32] = {0};
+  int count = 0;
+  int dark_cnt = 0;
+
   for (int y = y0; y <= y1; y++) {
     for (int x = x0; x <= x1; x++) {
       uint8_t lv = pixelLuma(x, y);
-      hist[lv >> 4]++;
-      sum += lv;
-      sq += (uint32_t)lv * lv;
+      hist[lv >> 3]++;
+      count++;
+      if ((float)lv < dark_thr_override) dark_cnt++;
     }
   }
 
-  // Approximate 75th percentile (skin/sclera brightness inside eye box)
-  int target75 = (count * 3) / 4;
-  int acc = 0, p75 = 160;
-  for (int b = 0; b < 16; b++) {
+  if (count < 16) return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  int t10 = count / 10;
+  int t90 = (count * 9) / 10;
+  int acc = 0;
+  float p10 = 0.0f, p90 = 255.0f;
+  bool got10 = false, got90 = false;
+  for (int b = 0; b < 32; b++) {
     acc += hist[b];
-    if (acc >= target75) { p75 = (b << 4) + 8; break; }
-  }
-  int mean = (int)(sum / count);
-  int var  = (int)(sq / count) - mean * mean;
-  if (var < 0) var = 0;
-  float std_luma = sqrtf((float)var);
-
-  // Dark iris/pupil threshold: significantly below local bright skin/sclera
-  int dark_thr = p75 - (int)max(18.0f, std_luma * 0.90f);
-  if (dark_thr < 15) dark_thr = 15;
-
-  // Measure dark pixel count AND true vertical/horizontal dark span (EAR proxy!)
-  int dark_cnt = 0;
-  int min_dx = w, max_dx = -1, min_dy = h, max_dy = -1;
-  for (int y = y0; y <= y1; y++) {
-    for (int x = x0; x <= x1; x++) {
-      if ((int)pixelLuma(x, y) < dark_thr) {
-        dark_cnt++;
-        int rx = x - x0, ry = y - y0;
-        if (rx < min_dx) min_dx = rx;
-        if (rx > max_dx) max_dx = rx;
-        if (ry < min_dy) min_dy = ry;
-        if (ry > max_dy) max_dy = ry;
-      }
-    }
+    if (!got10 && acc >= t10) { p10 = (float)(b * 8 + 4); got10 = true; }
+    if (!got90 && acc >= t90) { p90 = (float)(b * 8 + 4); got90 = true; break; }
   }
 
-  float dark_ratio = (float)dark_cnt / (float)count;
-  float ear_proxy = 0.0f;
-  if (dark_cnt >= 4 && max_dx > min_dx) {
-    float v_span = (float)(max_dy - min_dy + 1);
-    float h_span = (float)(max_dx - min_dx + 1);
-    ear_proxy = v_span / h_span;
-    if (ear_proxy > 1.2f) ear_proxy = 1.2f;
-  }
-
-  // Normalize each orthogonal signal to 0..100
-  float ear_norm  = min(100.0f, ear_proxy * 110.0f);
-  float dark_norm = min(100.0f, dark_ratio * 260.0f);
-  float var_norm  = min(100.0f, std_luma * 2.2f);
-
-  float total = 0.45f * ear_norm + 0.35f * dark_norm + 0.20f * var_norm;
-  return {total, ear_proxy, dark_ratio, std_luma};
+  float range = max(0.0f, p90 - p10);
+  float darkness = max(0.0f, cheek_luma - p10);
+  float dark_frac = (float)dark_cnt / (float)count;
+  return {dark_frac, range, darkness, p10, p90};
 }
 
-// ---------------- Calibration & Metrics ----------------
-static void addCalibrationSample(float sc) {
-  if (cal_count >= CALIBRATION_SAMPLES) return;
-  cal_vals[cal_count++] = sc;
-  if (cal_count < CALIBRATION_SAMPLES) return;
+// Compute % openness relative to frozen open-eye reference (100% = open!)
+static float computeOpenRatioPct(const EyeRef &ref, const EyeRaw &raw) {
+  float r_dark  = raw.dark_frac / max(0.06f, ref.ref_dark_frac);
+  float r_range = raw.range     / max(18.0f, ref.ref_range);
+  float r_drop  = raw.darkness  / max(16.0f, ref.ref_contrast);
 
-  for (int i = 1; i < CALIBRATION_SAMPLES; i++) {
-    float key = cal_vals[i];
-    int j = i - 1;
-    while (j >= 0 && cal_vals[j] > key) { cal_vals[j + 1] = cal_vals[j]; j--; }
-    cal_vals[j + 1] = key;
-  }
-  // Trimmed mean over [20%..90%] rejects blink dips
-  int s = CALIBRATION_SAMPLES / 5;
-  int e = (CALIBRATION_SAMPLES * 9) / 10;
-  float acc = 0.0f;
-  for (int i = s; i < e; i++) acc += cal_vals[i];
-  open_baseline = acc / (float)(e - s);
-  if (open_baseline < 20.0f) open_baseline = 20.0f;
+  // Clamp each sub-ratio so highlights don't mask a closed eye
+  r_dark  = min(1.25f, max(0.0f, r_dark));
+  r_range = min(1.25f, max(0.0f, r_range));
+  r_drop  = min(1.25f, max(0.0f, r_drop));
 
-  open_thr  = open_baseline * THR_RATIO;
-  open_hyst = open_baseline * HYST_RATIO;
-  calibrated = true;
-  Serial.printf("[CAL] Done: baseline=%.1f thr=%.1f hyst=%.1f\n",
-                open_baseline, open_thr, open_hyst);
+  // Fixed-threshold dark pupil fraction carries highest weight (collapses on closure!)
+  float fused = 0.50f * r_dark + 0.30f * r_range + 0.20f * r_drop;
+  return fused * 100.0f;
 }
 
 static int updatePerclos(bool closed) {
@@ -497,10 +429,10 @@ static float computeBlinkRate(uint32_t now_ms) {
   }
   if (valid < 2) return 0.0f;
   float span_s = (float)(now_ms - oldest) / 1000.0f;
-  return (float)(valid - 1) * 60.0f / (span_s < 1.0f ? 1.0f : span_s);
+  return (float)(valid - 1) * 60.0f / max(1.0f, span_s);
 }
 
-// ---------------- Overlay Drawing ----------------
+// ---------------- Drawing & Alerts ----------------
 static void drawBox(int x, int y, int w, int h, uint16_t color) {
   if (x < 0) x = 0; if (y < 0) y = 0;
   if (x + w >= FRAME_W) w = FRAME_W - x - 1;
@@ -517,13 +449,12 @@ static void drawBox(int x, int y, int w, int h, uint16_t color) {
 }
 
 static void drawCrosshair(int cx, int cy, uint16_t color) {
-  for (int d = -3; d <= 3; d++) {
+  for (int d = -2; d <= 2; d++) {
     if (cx + d >= 0 && cx + d < FRAME_W) rgb565_buf[cy * FRAME_W + cx + d] = color;
     if (cy + d >= 0 && cy + d < FRAME_H) rgb565_buf[(cy + d) * FRAME_W + cx] = color;
   }
 }
 
-// ---------------- Hardware Alert Outputs ----------------
 static void updateAlertOutputs(DrowsinessLevel lvl, uint32_t now_ms) {
   if (lvl == LVL_NORMAL) {
     alert_pin_state = false;
@@ -544,14 +475,13 @@ static void updateAlertOutputs(DrowsinessLevel lvl, uint32_t now_ms) {
   }
 }
 
-// ---------------- Fast Differential TFT Rendering ----------------
 static void drawStaticUI() {
   tft.fillScreen(COL_BG);
   tft.fillRect(0, 0, DISP_W, 24, COL_PANEL);
   tft.setTextColor(COL_CYAN, COL_PANEL);
   tft.setTextSize(1);
   tft.setCursor(8, 8);
-  tft.print("ESP32-CAM DROWSINESS v3.0 (YCbCr + EAR)");
+  tft.print("ESP32-CAM DROWSINESS v4.0 (REF LOCK)");
 
   tft.drawRect(PREV_X - 1, PREV_Y - 1, FRAME_W + 2, FRAME_H + 2, COL_BORDER);
   tft.drawRect(GRAPH_X - 1, GRAPH_Y - 1, GRAPH_W + 2, GRAPH_H + 2, COL_BORDER);
@@ -561,24 +491,18 @@ static void drawStaticUI() {
   tft.drawRoundRect(178, 29, 134, 183, 4, COL_BORDER);
 }
 
-// Draw only ONE vertical column per frame -> ~100x faster than full graph redraw!
-static void pushGraphSample(float score) {
+static void pushGraphSample(float pct) {
   int col_x = GRAPH_X + graph_x;
   tft.drawFastVLine(col_x, GRAPH_Y, GRAPH_H, 0x0841);
 
-  // Threshold pixel
-  int ty = GRAPH_Y + GRAPH_H - 1 - (int)(open_thr * (GRAPH_H - 2) / 100.0f);
-  if (ty < GRAPH_Y) ty = GRAPH_Y;
-  if (ty >= GRAPH_Y + GRAPH_H) ty = GRAPH_Y + GRAPH_H - 1;
-  if ((graph_x & 3) == 0) tft.drawPixel(col_x, ty, COL_WARNING);
+  // Map 0..130% vertically
+  int ty = GRAPH_Y + GRAPH_H - 1 - (int)((CLOSED_THR_PCT / 130.0f) * (GRAPH_H - 2));
+  if ((graph_x & 3) == 0) tft.drawPixel(col_x, max(GRAPH_Y, min(GRAPH_Y + GRAPH_H - 1, ty)), COL_WARNING);
 
-  // Score pixel
-  int sy = GRAPH_Y + GRAPH_H - 1 - (int)(score * (GRAPH_H - 2) / 100.0f);
-  if (sy < GRAPH_Y) sy = GRAPH_Y;
-  if (sy >= GRAPH_Y + GRAPH_H) sy = GRAPH_Y + GRAPH_H - 1;
+  int sy = GRAPH_Y + GRAPH_H - 1 - (int)((min(130.0f, max(0.0f, pct)) / 130.0f) * (GRAPH_H - 2));
+  sy = max(GRAPH_Y, min(GRAPH_Y + GRAPH_H - 1, sy));
   tft.fillRect(col_x, max(GRAPH_Y, sy - 1), 1, 2, eyes_closed ? COL_EMERG : COL_CYAN);
 
-  // Sweep cursor
   int next_x = (graph_x + 1) % GRAPH_W;
   tft.drawFastVLine(GRAPH_X + next_x, GRAPH_Y, GRAPH_H, COL_BORDER);
   graph_x = next_x;
@@ -586,7 +510,7 @@ static void pushGraphSample(float score) {
 
 static void renderTelemetry(bool face_ok, int perclos_pct, float blink_rate) {
   uint16_t st_col = !face_ok ? COL_MUTED : (!calibrated ? COL_CYAN : levelColor(current_level));
-  const char* st_txt = !face_ok ? "NOFACE" : (!calibrated ? "CALIB" : levelName(current_level));
+  const char* st_txt = !face_ok ? "NOFACE" : (!calibrated ? "CALIB" : (eyes_closed && current_level == LVL_NORMAL ? "CLOSED" : levelName(current_level)));
 
   tft.fillRect(184, 35, 122, 22, (current_level == LVL_EMERGENCY && face_ok) ? COL_EMERG : COL_BG);
   tft.setTextSize(2);
@@ -595,17 +519,17 @@ static void renderTelemetry(bool face_ok, int perclos_pct, float blink_rate) {
   tft.print(st_txt);
 
   tft.setTextSize(1);
-  tft.setTextColor(COL_WHITE, COL_PANEL);
+  tft.setTextColor(eyes_closed ? COL_EMERG : COL_WHITE, COL_PANEL);
   tft.setCursor(186, 68);
-  tft.printf("SCORE:%4.1f / %4.1f ", score_smooth, open_thr);
+  tft.printf("OPEN :%4.0f%% (t%2.0f%%)", ratio_smooth, CLOSED_THR_PCT);
+  tft.setTextColor(COL_WHITE, COL_PANEL);
   tft.setCursor(186, 84);
-  tft.printf("EAR  :%.2f / %.2f  ", last_ear_l, last_ear_r);
+  tft.printf("L / R:%4.0f%%/%4.0f%%", ratio_l_pct, ratio_r_pct);
   tft.setCursor(186, 100);
   tft.printf("PERCL:%3d%%         ", perclos_pct);
 
   tft.fillRect(186, 112, 116, 7, COL_BG);
-  int pw = (perclos_pct * 116) / 60;
-  if (pw > 116) pw = 116;
+  int pw = min(116, (perclos_pct * 116) / 60);
   tft.fillRect(186, 112, pw, 7, perclos_pct >= PERCLOS_ALARM_PCT ? COL_EMERG :
                (perclos_pct >= PERCLOS_WARN_PCT ? COL_WARNING : COL_NORMAL));
 
@@ -631,15 +555,16 @@ static void renderTelemetry(bool face_ok, int perclos_pct, float blink_rate) {
     tft.print("Move face into camera view...");
   } else if (!calibrated) {
     tft.setTextColor(COL_CYAN, COL_PANEL);
-    tft.printf("Calibrating %d/%d (keep eyes open)", cal_count, CALIBRATION_SAMPLES);
+    tft.printf("Calibrating %d/%d — keep eyes OPEN", cal_count, CALIBRATION_SAMPLES);
   } else if (current_level == LVL_EMERGENCY) {
     tft.setTextColor(COL_EMERG, COL_PANEL);
     tft.print("WAKE UP! Sustained eye closure!");
+  } else if (eyes_closed) {
+    tft.setTextColor(COL_EMERG, COL_PANEL);
+    tft.printf("EYES CLOSED (%.0f%%) | %.2fs", ratio_smooth, (float)closed_dur_ms / 1000.0f);
   } else {
     tft.setTextColor(COL_NORMAL, COL_PANEL);
-    tft.printf("Face OK | %s | Frame #%lu",
-               eyes_closed ? "EYES CLOSED" : "EYES OPEN",
-               (unsigned long)frame_counter);
+    tft.printf("EYES OPEN (%.0f%%) | #%lu", ratio_smooth, (unsigned long)frame_counter);
   }
 }
 
@@ -684,7 +609,7 @@ static bool initCamera() {
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== ESP32-CAM Drowsiness v3.0 (YCbCr Face + Eye-Aperture EAR) ===");
+  Serial.println("\n=== ESP32-CAM Drowsiness v4.0 (Open-Eye Reference Lock) ===");
   Serial.printf("Free heap (boot): %lu B | PSRAM: %lu B\n",
                 (unsigned long)ESP.getFreeHeap(),
                 (unsigned long)ESP.getFreePsram());
@@ -724,10 +649,7 @@ void setup() {
 }
 
 void loop() {
-  if (!cam_ready || !rgb565_buf) {
-    delay(500);
-    return;
-  }
+  if (!cam_ready || !rgb565_buf) { delay(500); return; }
 
   uint32_t now_ms = millis();
   camera_fb_t* fb = esp_camera_fb_get();
@@ -748,52 +670,89 @@ void loop() {
   FaceBox face = detectFace();
   int perclos_pct = 0;
   float blink_rate = computeBlinkRate(now_ms);
-  EyePoint le = {sm_lx, sm_ly, 22, 16};
-  EyePoint re = {sm_rx, sm_ry, 22, 16};
 
   if (face.valid) {
-    // Anatomical eye search zones inside tracked face bounding box
-    int ey_top = face.y + (face.h * 26) / 100;
-    int ey_h   = (face.h * 26) / 100;
-    int lx_s   = face.x + (face.w * 12) / 100;
-    int rx_s   = face.x + (face.w * 52) / 100;
-    int half_w = (face.w * 36) / 100;
-
-    le = locateEyeCenter(lx_s, ey_top, half_w, ey_h, sm_lx, sm_ly);
-    re = locateEyeCenter(rx_s, ey_top, half_w, ey_h, sm_rx, sm_ry);
-    sm_lx = le.cx; sm_ly = le.cy;
-    sm_rx = re.cx; sm_ry = re.cy;
-
-    EyeScore sl = scoreEye(le);
-    EyeScore sr = scoreEye(re);
-    last_ear_l = sl.ear_proxy;
-    last_ear_r = sr.ear_proxy;
-
-    // Bilateral fusion: resists single-eye shadow while catching symmetric closure
-    float avg_s = 0.5f * (sl.total + sr.total);
-    float min_s = min(sl.total, sr.total);
-    float raw_score = 0.60f * avg_s + 0.40f * min_s;
-
-    if (score_smooth <= 0.1f) score_smooth = raw_score;
-    else score_smooth = 0.55f * raw_score + 0.45f * score_smooth;
-
-    pushGraphSample(score_smooth);
+    float cheek_luma = sampleCheekLuma(face);
 
     if (!calibrated) {
-      addCalibrationSample(raw_score);
-      current_level = LVL_NORMAL;
+      // During calibration, locate open eyes and accumulate fixed reference stats
+      locateEyeCenter(face, true, eyeL);
+      locateEyeCenter(face, false, eyeR);
+
+      // Compute midpoint threshold from cheek luma & open eye p10
+      EyeRaw rl = measureEye(eyeL, cheek_luma, cheek_luma * 0.72f);
+      EyeRaw rr = measureEye(eyeR, cheek_luma, cheek_luma * 0.72f);
+
+      cal_l_p10 += rl.p10; cal_l_p90 += rl.p90; cal_l_rg += rl.range; cal_l_dk += rl.darkness;
+      cal_r_p10 += rr.p10; cal_r_p90 += rr.p90; cal_r_rg += rr.range; cal_r_dk += rr.darkness;
+      cal_cheek += cheek_luma;
+      cal_count++;
+
+      if (cal_count >= CALIBRATION_SAMPLES) {
+        float n = (float)cal_count;
+        float avg_cheek = cal_cheek / n;
+
+        // Lock FIXED pupil threshold halfway between pupil dark (p10) and skin/sclera (p90)
+        float lp10 = cal_l_p10 / n, lp90 = cal_l_p90 / n;
+        float rp10 = cal_r_p10 / n, rp90 = cal_r_p90 / n;
+        eyeL.fixed_pupil_thr = lp10 + (lp90 - lp10) * 0.42f;
+        eyeR.fixed_pupil_thr = rp10 + (rp90 - rp10) * 0.42f;
+
+        // Measure dark fraction cleanly with the newly locked fixed threshold
+        EyeRaw rl2 = measureEye(eyeL, avg_cheek, eyeL.fixed_pupil_thr);
+        EyeRaw rr2 = measureEye(eyeR, avg_cheek, eyeR.fixed_pupil_thr);
+
+        eyeL.ref_dark_frac = max(0.08f, rl2.dark_frac);
+        eyeL.ref_range     = max(20.0f, cal_l_rg / n);
+        eyeL.ref_contrast  = max(18.0f, cal_l_dk / n);
+
+        eyeR.ref_dark_frac = max(0.08f, rr2.dark_frac);
+        eyeR.ref_range     = max(20.0f, cal_r_rg / n);
+        eyeR.ref_contrast  = max(18.0f, cal_r_dk / n);
+
+        calibrated = true;
+        Serial.printf(
+          "[CAL] LOCKED! L(thr=%.0f df=%.2f rg=%.0f) R(thr=%.0f df=%.2f rg=%.0f)\n",
+          eyeL.fixed_pupil_thr, eyeL.ref_dark_frac, eyeL.ref_range,
+          eyeR.fixed_pupil_thr, eyeR.ref_dark_frac, eyeR.ref_range
+        );
+      }
+      pushGraphSample(100.0f);
     } else {
+      // ONLY allow eye anchors to drift slowly when eyes are clearly OPEN
+      if (!eyes_closed && ratio_smooth >= TRACK_UNLOCK_PCT) {
+        locateEyeCenter(face, true, eyeL);
+        locateEyeCenter(face, false, eyeR);
+      }
+
+      // Measure against FROZEN open-eye references (never adapts to closed eyelids!)
+      EyeRaw rl = measureEye(eyeL, cheek_luma, eyeL.fixed_pupil_thr);
+      EyeRaw rr = measureEye(eyeR, cheek_luma, eyeR.fixed_pupil_thr);
+      ratio_l_pct = computeOpenRatioPct(eyeL, rl);
+      ratio_r_pct = computeOpenRatioPct(eyeR, rr);
+
+      // Bilateral fusion weighted toward the lower eye so genuine closure drops sharply
+      float avg_r = 0.5f * (ratio_l_pct + ratio_r_pct);
+      float min_r = min(ratio_l_pct, ratio_r_pct);
+      ratio_pct = 0.55f * avg_r + 0.45f * min_r;
+
+      // Snappy response: 70% new frame so closing eyes triggers immediately!
+      ratio_smooth = 0.70f * ratio_pct + 0.30f * ratio_smooth;
+      pushGraphSample(ratio_smooth);
+
+      // Hysteresis state machine
+      int min_blink_frames = (current_fps < 6.0f) ? 1 : 2;
       if (!eyes_closed) {
-        if (raw_score < open_thr) {
+        if (ratio_smooth < CLOSED_THR_PCT) {
           eyes_closed = true;
           closed_since_ms = now_ms;
           closed_dur_ms = 0;
           closed_frames = 1;
         }
       } else {
-        if (raw_score > open_thr + open_hyst) {
+        if (ratio_smooth > REOPEN_THR_PCT) {
           uint32_t dur = now_ms - closed_since_ms;
-          if (closed_frames >= BLINK_MIN_FRAMES && dur >= BLINK_MIN_MS && dur <= BLINK_MAX_MS) {
+          if (closed_frames >= min_blink_frames && dur >= BLINK_MIN_MS && dur <= BLINK_MAX_MS) {
             blink_count++;
             blink_ts_ring[blink_ts_idx] = now_ms;
             blink_ts_idx = (blink_ts_idx + 1) % 32;
@@ -830,13 +789,12 @@ void loop() {
       current_level = lvl;
     }
 
-    // Draw tracked face box + tight pupil crosshairs & eye ROIs
     drawBox(face.x, face.y, face.w, face.h, COL_FACE);
     uint16_t ec = eyes_closed ? COL_EMERG : COL_CYAN;
-    drawBox(le.cx - le.rw / 2, le.cy - le.rh / 2, le.rw, le.rh, ec);
-    drawBox(re.cx - re.rw / 2, re.cy - re.rh / 2, re.rw, re.rh, ec);
-    drawCrosshair(le.cx, le.cy, COL_WARNING);
-    drawCrosshair(re.cx, re.cy, COL_WARNING);
+    drawBox(eyeL.cx - eyeL.rw / 2, eyeL.cy - eyeL.rh / 2, eyeL.rw, eyeL.rh, ec);
+    drawBox(eyeR.cx - eyeR.rw / 2, eyeR.cy - eyeR.rh / 2, eyeR.rw, eyeR.rh, ec);
+    drawCrosshair(eyeL.cx, eyeL.cy, COL_WARNING);
+    drawCrosshair(eyeR.cx, eyeR.cy, COL_WARNING);
   } else {
     current_level = LVL_NORMAL;
     eyes_closed = false;
@@ -845,30 +803,25 @@ void loop() {
   }
 
   updateAlertOutputs(current_level, now_ms);
-
-  // Blit camera preview every frame
   tft.drawRGBBitmap(PREV_X, PREV_Y, rgb565_buf, FRAME_W, FRAME_H);
 
-  // Throttle text telemetry panel updates (4 Hz) to maximize FPS
-  if (now_ms - last_hud_ms >= 250) {
+  if (now_ms - last_hud_ms >= 200) {
     last_hud_ms = now_ms;
     renderTelemetry(face.valid, perclos_pct, blink_rate);
   }
 
-  // Serial telemetry (2 Hz)
   if (now_ms - last_serial_ms >= 500) {
     last_serial_ms = now_ms;
     Serial.printf(
-      "[V3] f=%lu face=%d(%d,%d,%dx%d) cal=%d st=%s sc=%.1f thr=%.1f earL=%.2f earR=%.2f percl=%d%% blk=%lu cl=%.2fs fps=%.1f\n",
+      "[V4] f=%lu cal=%d st=%s open=%.0f%% (L%.0f/R%.0f) closed=%d dur=%.2fs percl=%d%% blk=%lu fps=%.1f\n",
       (unsigned long)frame_counter,
-      face.valid ? 1 : 0, face.x, face.y, face.w, face.h,
       calibrated ? 1 : 0,
       levelName(current_level),
-      score_smooth, open_thr,
-      last_ear_l, last_ear_r,
+      ratio_smooth, ratio_l_pct, ratio_r_pct,
+      eyes_closed ? 1 : 0,
+      (float)closed_dur_ms / 1000.0f,
       perclos_pct,
       (unsigned long)blink_count,
-      (float)closed_dur_ms / 1000.0f,
       current_fps
     );
   }
