@@ -1,6 +1,23 @@
-# ESP32-CAM Optimal Drowsiness Detection Firmware (v2.1)
+# ESP32-CAM Optimal Drowsiness Detection Firmware (v3.0)
 
-Ultra-low-RAM, zero-leak Arduino C++ firmware engineered specifically for the **AI-Thinker ESP32-CAM (OV2640)** and verified live in the [Velxio ESP32-CAM Simulator](https://velxio.dev/esp32-cam-simulator/) (even with `PSRAM: 0 B`).
+Ultra-low-RAM, zero-leak Arduino C++ firmware engineered specifically for the **AI-Thinker ESP32-CAM (OV2640)** using a **YCbCr skin-color face tracker + eyebrow-resistant pupil crosshair locator + multi-feature vertical/horizontal EAR proxy**.
+
+## v3.0 Algorithm Pipeline (vs. v2.1)
+
+Version 3.0 completely replaces the fixed-ROI horizontal-edge heuristic (`v2.1`, which could lock onto eyebrows or glasses) with a 3-stage anatomical CV pipeline:
+
+1. **YCbCr Skin-Color Face Tracker (`80×60` subsampled):**
+   - Segments skin pixels using lighting-robust BT.601 `YCbCr` (`Cb ∈ [75, 130]`, `Cr ∈ [131, 178]`).
+   - Extracts the dominant contiguous face bounding box `(fx, fy, fw, fh)` via row/column histograms and smooths it with EMA.
+2. **Eyebrow-Resistant Dual-Eye / Pupil Center Locator:**
+   - Inside the anatomical upper-face left/right zones, scores dark pupil/iris cores flanked horizontally by brighter sclera/skin and bounded below by cheek skin — suppressing eyebrow false locks.
+3. **Multi-Feature Embedded EAR Proxy (`0..100` Openness Score):**
+   - **Vertical/Horizontal Aperture Ratio (`v_span / h_span`)**: direct embedded proxy for Eye Aspect Ratio.
+   - **Adaptive Dark Iris Ratio**: fraction of pixels below local 75th-percentile sclera/skin brightness (lighting-invariant).
+   - **Local Contrast (`stddev`)**: high when dark pupil + bright sclera are visible, low on closed uniform eyelid.
+   - Bilateral fusion (`0.60 * avg + 0.40 * min`) resists single-eye shadows while catching symmetric closure.
+4. **Differential TFT Rendering:**
+   - Draws only the **1 new sparkline column** per frame and throttles text panel updates to `4 Hz` for higher FPS and fewer SPI stalls.
 
 ## Embedded Engineering Trade-offs
 
