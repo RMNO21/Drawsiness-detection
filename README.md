@@ -201,6 +201,7 @@ python main.py --benchmark
 - [EAR, MAR & Head Pose Geometry](docs/EAR_GEOMETRY_ARCHITECTURE.md)
 - [Low-Light Vision Guide](docs/LOW_LIGHT_VISION_GUIDE.md)
 - [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
+- [Scientific References & Papers](docs/REFERENCES.md) ([BibTeX](docs/papers/references.bib))
 
 ## License
 

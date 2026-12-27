@@ -44,3 +44,7 @@ Six canonical 3D model points matching landmarks `[30, 8, 36, 45, 48, 54]` (nose
 
 - Moderate downward glances attenuate the EAR threshold slightly (capped at `0.80x`) to reduce false alarms.
 - Sustained deep downward nods (`pitch >= head_nod_pitch_deg` for `>= head_nod_duration_sec`) escalate to `ALARM` / `EMERGENCY` independently of eye visibility.
+
+## References
+
+For full citations, BibTeX entries, and downloaded open-access papers, see [Scientific References & Open-Access Papers](REFERENCES.md) and [`papers/references.bib`](papers/references.bib).
